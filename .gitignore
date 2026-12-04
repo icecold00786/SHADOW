@@ -1,0 +1,20 @@
+node_modules
+.env
+data/rooms.json
+data/rooms.json.tmp
+
+# Recovery backup exclusions
+/backup/
+/.syntax-check/
+/data/rooms.json
+/data/rooms.json.tmp
+
+# Temporary files and runtime logs
+/0
+/0.0001
+/0?1+skillPower*.9:1
+/sed
+/.shadow-check-1.js
+/server-start.log
+/shadow-server.log
+/shadow-server.pid

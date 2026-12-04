@@ -1,0 +1,418 @@
+const rooms = new Map();
+const queue = [];
+let serial = 0;
+
+function key(f,x,z){return `${f}:${x}:${z}`;}
+function state(r){
+ return {
+  phase:r.phase,round:r.round,score:[...r.score],tiles:r.tiles,
+  players:r.players.map(p=>({
+   id:p.id,username:p.username,x:p.x,z:p.z,
+   floor:p.floor,yaw:Number(p.yaw)||0,falling:p.falling,hp:p.hp,maxHp:100,
+   ammo:p.ammo??12,maxAmmo:p.maxAmmo??12,
+   reloading:(p.reloadingUntil||0)>Date.now()
+  }))
+ };
+}
+function broadcast(io,r){
+ io.to(r.id).emit("skyfall:state",state(r));
+}
+function resetRound(io,r){
+ r.phase="active";r.tiles={};
+ r.players.forEach((p,i)=>{
+  Object.assign(p,{x:i?6:1,z:3,floor:0,falling:false,hp:100,ammo:12,maxAmmo:12,reloadingUntil:0,lastMove:0,lastFire:0,lastDodge:0});
+ });
+ broadcast(io,r);
+ io.to(r.id).emit("skyfall:round",{round:r.round,score:[...r.score]});
+}
+function finishRound(io,r,loser){
+ if(r.phase!=="active")return;
+ r.phase="roundEnd";
+ const winner=loser===0?1:0;
+ r.score[winner]++;
+ io.to(r.id).emit("skyfall:roundEnd",{
+  winner:r.players[winner].username,score:[...r.score],round:r.round
+ });
+ if(r.score[winner]>=3){
+  r.phase="matchEnd";
+  if(r.aiTimer)clearInterval(r.aiTimer);
+  io.to(r.id).emit("skyfall:matchEnd",{
+   winner:r.players[winner].username,score:[...r.score]
+  });
+  return;
+ }
+ setTimeout(()=>{
+  if(!rooms.has(r.id)||r.phase!=="roundEnd")return;
+  r.round++;resetRound(io,r);
+ },2200);
+}
+function detach(s,io){
+ if(s.data.skyfallQueue){
+  const i=queue.findIndex(p=>p.id===s.id);
+  if(i>=0)queue.splice(i,1);
+  s.data.skyfallQueue=false;
+ }
+ const id=s.data.skyfallRoom;
+ if(!id)return;
+ s.data.skyfallRoom=null;
+ const r=rooms.get(id);
+ if(!r)return;
+ if(r.aiTimer)clearInterval(r.aiTimer);
+ r.phase="matchEnd";
+ const i=r.players.findIndex(p=>p.id===s.id);
+ const winner=r.players[i===0?1:0];
+ if(winner)io.to(id).emit("skyfall:matchEnd",{
+  winner:winner.username,score:[...r.score],reason:"opponent_left"
+ });
+ rooms.delete(id);
+}
+
+function startPracticeAI(io,r){
+ if(r.aiTimer)clearInterval(r.aiTimer);
+ r.aiTimer=setInterval(()=>{
+  if(!rooms.has(r.id)||r.phase!=="active")return;
+  const ai=r.players[1],human=r.players[0],now=Date.now();
+  if(!ai||!human||ai.falling||human.falling)return;
+
+  if((ai.reloadingUntil||0)>now)return;
+  if((ai.ammo??12)<=0){
+   ai.reloadingUntil=now+2400;
+   io.to(r.id).emit("skyfall:reload",{playerId:ai.id,duration:2400,complete:false});
+   broadcast(io,r);
+   setTimeout(()=>{
+    if(rooms.get(r.id)!==r||r.phase!=="active")return;
+    ai.ammo=ai.maxAmmo??12;ai.reloadingUntil=0;
+    io.to(r.id).emit("skyfall:reload",{playerId:ai.id,complete:true,ammo:ai.ammo});
+    broadcast(io,r);
+   },2400);
+   return;
+  }
+
+  if(ai.floor===human.floor){
+   const dx=human.x-ai.x,dz=human.z-ai.z;
+   if(Math.abs(dx)+Math.abs(dz)<=6&&(dx===0||dz===0)){
+    const sx=Math.sign(dx),sz=Math.sign(dz),distance=Math.abs(dx)+Math.abs(dz);
+    let clear=true;
+    for(let n=1;n<distance;n++){
+     const t=r.tiles[key(ai.floor,ai.x+sx*n,ai.z+sz*n)];
+     if(t?.state==="broken"||t?.state==="white"||t?.breaking){clear=false;break;}
+    }
+    const targetTile=r.tiles[key(human.floor,human.x,human.z)];
+    if(r.aiFireEnabled&&clear&&targetTile?.state!=="broken"&&!targetTile?.breaking&&now-ai.lastFire>950){
+     ai.lastFire=now;ai.ammo=Math.max(0,ai.ammo-1);
+     const k=key(human.floor,human.x,human.z),impact={x:human.x,z:human.z,floor:human.floor};
+     if(targetTile?.state!=="yellow")r.tiles[k]={state:"yellow",steppedOff:false};
+     io.to(r.id).emit("skyfall:tile",{key:k,state:"yellow"});
+     io.to(r.id).emit("skyfall:water",{
+      from:{x:ai.x,z:ai.z,floor:ai.floor},
+      to:impact,mode:"rapid",power:0.25
+     });
+     broadcast(io,r);
+     setTimeout(()=>{
+      if(rooms.get(r.id)!==r||r.phase!=="active")return;
+      if(human.falling||human.x!==impact.x||human.z!==impact.z||human.floor!==impact.floor){
+       io.to(r.id).emit("skyfall:miss",{playerId:human.id,shooterId:ai.id});
+       return;
+      }
+      human.hp=Math.max(0,(human.hp??100)-10);
+      io.to(r.id).emit("skyfall:hit",{
+       playerId:human.id,shooterId:ai.id,
+       hitDx:Math.sign(ai.x-human.x),hitDz:Math.sign(ai.z-human.z),
+       damage:10,hp:human.hp,maxHp:100,mode:"rapid"
+      });
+      broadcast(io,r);
+      if(human.hp<=0)finishRound(io,r,0);
+     },320);
+     return;
+    }
+   }
+  }
+
+  if(now-ai.lastMove<560)return;
+  const candidates=[
+   {dx:Math.sign(human.x-ai.x),dz:0},
+   {dx:0,dz:Math.sign(human.z-ai.z)},
+   {dx:ai.x<human.x?-1:1,dz:0},
+   {dx:0,dz:ai.z<human.z?-1:1}
+  ].filter(v=>Math.abs(v.dx)+Math.abs(v.dz)===1);
+  for(const move of candidates){
+   const nx=ai.x+move.dx,nz=ai.z+move.dz;
+   if(nx<0||nx>7||nz<0||nz>7)continue;
+   const tile=r.tiles[key(ai.floor,nx,nz)];
+   if(tile?.state==="broken"||tile?.state==="white"||tile?.breaking||tile?.state==="yellow")continue;
+   ai.lastMove=now;ai.x=nx;ai.z=nz;
+   broadcast(io,r);
+   break;
+  }
+ },350);
+}
+
+function attachSkyfall(socket,io){
+
+ socket.on("skyfall:practice",data=>{
+  if(socket.data.skyfallRoom||socket.data.skyfallQueue)return;
+  const username=String(data?.username||"PLAYER")
+   .replace(/[^a-zA-Z0-9_!@#$%^&*.-]/g,"").slice(0,12)||"PLAYER";
+  const id="SFP"+Date.now().toString(36).toUpperCase()+(++serial).toString(36).toUpperCase();
+  const r={practice:true,aiFireEnabled:true,
+   id,phase:"active",round:1,score:[0,0],tiles:{},
+   players:[
+    {id:socket.id,username,x:1,z:3,floor:0,falling:false,hp:100,ammo:12,maxAmmo:12,reloadingUntil:0,lastMove:0,lastFire:0,lastDodge:0},
+    {id:"AI_"+id,username:"RAVEN",x:6,z:3,floor:0,falling:false,hp:100,ammo:12,maxAmmo:12,reloadingUntil:0,lastMove:0,lastFire:0,lastDodge:0}
+   ]
+  };
+  rooms.set(id,r);
+  socket.data.skyfallRoom=id;
+  socket.join(id);
+  socket.emit("skyfall:matched",{
+   roomId:id,playerIndex:0,opponent:"RAVEN",practice:true,state:state(r)
+  });
+  startPracticeAI(io,r);
+ });
+
+ socket.on("skyfall:practice-ai-fire",data=>{
+  const r=rooms.get(socket.data.skyfallRoom);
+  if(!r||!r.practice||r.players[0]?.id!==socket.id)return;
+  r.aiFireEnabled=data?.enabled===true;
+  socket.emit("skyfall:practice-ai-fire-state",{enabled:r.aiFireEnabled});
+ });
+
+ socket.on("skyfall:queue",data=>{
+  if(socket.data.skyfallRoom||socket.data.skyfallQueue)return;
+  const username=String(data?.username||"PLAYER")
+   .replace(/[^a-zA-Z0-9_!@#$%^&*.-]/g,"").slice(0,12)||"PLAYER";
+  const i=queue.findIndex(p=>p.id!==socket.id&&io.sockets.sockets.has(p.id));
+  if(i<0){
+   queue.push({id:socket.id,username});
+   socket.data.skyfallQueue=true;
+   socket.emit("skyfall:queued");
+   return;
+  }
+  const other=queue.splice(i,1)[0];
+  const opponent=io.sockets.sockets.get(other.id);
+  if(!opponent){
+   queue.push({id:socket.id,username});
+   socket.data.skyfallQueue=true;
+   socket.emit("skyfall:queued");
+   return;
+  }
+  opponent.data.skyfallQueue=false;
+  const id="SF"+Date.now().toString(36).toUpperCase()+(++serial).toString(36).toUpperCase();
+  const r={
+   id,phase:"active",round:1,score:[0,0],tiles:{},
+   players:[
+    {id:other.id,username:other.username,x:1,z:3,floor:0,falling:false,hp:100,ammo:12,maxAmmo:12,reloadingUntil:0,lastMove:0,lastFire:0,lastDodge:0},
+    {id:socket.id,username,x:6,z:3,floor:0,falling:false,hp:100,ammo:12,maxAmmo:12,reloadingUntil:0,lastMove:0,lastFire:0,lastDodge:0}
+   ]
+  };
+  rooms.set(id,r);
+  r.players.forEach((p,index)=>{
+   const client=io.sockets.sockets.get(p.id);
+   client.data.skyfallRoom=id;
+   client.join(id);
+   client.emit("skyfall:matched",{
+    roomId:id,playerIndex:index,
+    opponent:r.players[1-index].username,state:state(r)
+   });
+  });
+ });
+
+ socket.on("skyfall:look",data=>{
+  const r=rooms.get(socket.data.skyfallRoom);
+  if(!r||r.phase!=="active"||!data||!Number.isFinite(Number(data.yaw)))return;
+  const p=r.players.find(v=>v.id===socket.id);
+  if(!p||p.falling)return;
+  p.yaw=Math.atan2(Math.sin(Number(data.yaw)),Math.cos(Number(data.yaw)));
+  broadcast(io,r);
+ });
+ socket.on("skyfall:move",data=>{
+  const r=rooms.get(socket.data.skyfallRoom);
+  if(!r||r.phase!=="active"||!data)return;
+  const p=r.players.find(v=>v.id===socket.id);
+  if(!p||p.falling||Date.now()-p.lastMove<115)return;
+  const dx=Math.max(-1,Math.min(1,Math.trunc(Number(data.dx)||0)));
+  const dz=Math.max(-1,Math.min(1,Math.trunc(Number(data.dz)||0)));
+  if(Math.abs(dx)+Math.abs(dz)!==1)return;
+  const nx=Math.max(0,Math.min(7,p.x+dx));
+  const nz=Math.max(0,Math.min(7,p.z+dz));
+  if(nx===p.x&&nz===p.z)return;
+  p.lastMove=Date.now();
+  const old=r.tiles[key(p.floor,p.x,p.z)];
+  if(old?.state==="yellow")old.steppedOff=true;
+  p.x=nx;p.z=nz;p.yaw=Math.atan2(dx,dz);
+  const tile=r.tiles[key(p.floor,nx,nz)];
+  if(tile?.state==="yellow"&&tile.steppedOff&&!tile.breaking){
+   tile.state="white";tile.breaking=true;p.falling=true;
+   io.to(r.id).emit("skyfall:tile",{key:key(p.floor,nx,nz),state:"white"});
+   broadcast(io,r);
+   setTimeout(()=>{
+    if(!rooms.has(r.id)||r.phase!=="active")return;
+    tile.state="broken";
+    if(p.floor>=3){
+     finishRound(io,r,r.players.indexOf(p));return;
+    }
+    p.floor++;p.falling=false;
+    broadcast(io,r);
+    io.to(r.id).emit("skyfall:fall",{
+     playerId:p.id,floor:p.floor,x:p.x,z:p.z
+    });
+   },500);
+   return;
+  }
+  broadcast(io,r);
+ });
+
+ socket.on("skyfall:dodge",data=>{
+  const r=rooms.get(socket.data.skyfallRoom);
+  if(!r||r.phase!=="active"||!data){
+   socket.emit("skyfall:dodgeRejected");
+   return;
+  }
+  const p=r.players.find(v=>v.id===socket.id);
+  const now=Date.now();
+  if(!p||p.falling||now-p.lastDodge<1400||now-p.lastMove<115){
+   socket.emit("skyfall:dodgeRejected");
+   return;
+  }
+
+  const dx=Math.trunc(Number(data.dx)||0);
+  const dz=Math.trunc(Number(data.dz)||0);
+  if(Math.abs(dx)+Math.abs(dz)!==1){
+   socket.emit("skyfall:dodgeRejected");
+   return;
+  }
+
+  const nx=p.x+dx;
+  const nz=p.z+dz;
+  if(nx<0||nx>7||nz<0||nz>7){
+   socket.emit("skyfall:dodgeRejected");
+   return;
+  }
+
+  p.lastDodge=now;
+  p.lastMove=now;
+  const old=r.tiles[key(p.floor,p.x,p.z)];
+  if(old?.state==="yellow")old.steppedOff=true;
+  p.x=nx;p.z=nz;
+
+  const tile=r.tiles[key(p.floor,nx,nz)];
+  if(tile?.state==="yellow"&&tile.steppedOff&&!tile.breaking){
+   tile.state="white";tile.breaking=true;p.falling=true;
+   io.to(r.id).emit("skyfall:tile",{key:key(p.floor,nx,nz),state:"white"});
+   broadcast(io,r);
+   setTimeout(()=>{
+    if(!rooms.has(r.id)||r.phase!=="active")return;
+    tile.state="broken";
+    if(p.floor>=3){
+     finishRound(io,r,r.players.indexOf(p));return;
+    }
+    p.floor++;p.falling=false;
+    broadcast(io,r);
+    io.to(r.id).emit("skyfall:fall",{playerId:p.id,floor:p.floor,x:p.x,z:p.z});
+   },500);
+   return;
+  }
+
+  io.to(r.id).emit("skyfall:dodged",{playerId:p.id,dx,dz});
+  broadcast(io,r);
+ });
+
+ socket.on("skyfall:fire",(data)=>{
+  const r=rooms.get(socket.data.skyfallRoom);
+  if(!r||r.phase!=="active")return;
+  const shooter=r.players.find(p=>p.id===socket.id);
+  const target=r.players.find(p=>p.id!==socket.id);
+  const mode=data?.mode==="charge"?"charge":"rapid";
+  const chargeMs=Math.max(0,Math.min(1600,Number(data?.chargeMs)||0));
+  if(mode==="charge"&&chargeMs<400)return;
+  const cooldown=mode==="charge"?900:280;
+  const damage=mode==="charge"?Math.round(22+chargeMs/1600*18):10;
+  const ammoCost=mode==="charge"?2:1;
+  if(!shooter||!target||shooter.falling||Date.now()-shooter.lastFire<cooldown)return;
+  if(Date.now()<(shooter.reloadingUntil||0)||(shooter.ammo??12)<ammoCost)return;
+  if(shooter.floor!==target.floor)return;
+
+  const dx=Math.trunc(Number(data?.dx)||0);
+  const dz=Math.trunc(Number(data?.dz)||0);
+  if(Math.abs(dx)+Math.abs(dz)!==1)return;
+
+  const tx=target.x-shooter.x;
+  const tz=target.z-shooter.z;
+  const distance=Math.abs(tx)+Math.abs(tz);
+  if(distance<1||distance>6)return;
+  if(tx!==dx*distance||tz!==dz*distance)return;
+
+  for(let step=1;step<distance;step++){
+   const k=key(shooter.floor,shooter.x+dx*step,shooter.z+dz*step);
+   const obstacle=r.tiles[k];
+   if(obstacle?.state==="broken"||obstacle?.breaking)return;
+  }
+
+  const k=key(target.floor,target.x,target.z);
+  const tile=r.tiles[k];
+  if(tile?.state==="broken"||tile?.breaking)return;
+
+  shooter.lastFire=Date.now();
+  shooter.ammo-=ammoCost;
+  if(tile?.state!=="yellow")r.tiles[k]={state:"yellow",steppedOff:false};
+
+  io.to(r.id).emit("skyfall:tile",{key:k,state:"yellow"});
+  broadcast(io,r);
+  const impact={x:target.x,z:target.z,floor:target.floor};
+  io.to(r.id).emit("skyfall:water",{
+   from:{x:shooter.x,z:shooter.z,floor:shooter.floor},
+   to:impact,mode,power:mode==="charge"?chargeMs/1600:0.25
+  });
+  setTimeout(()=>{
+   if(rooms.get(r.id)!==r||r.phase!=="active")return;
+   const liveTarget=r.players.find(p=>p.id===target.id);
+   if(!liveTarget||liveTarget.falling||
+      liveTarget.x!==impact.x||liveTarget.z!==impact.z||
+      liveTarget.floor!==impact.floor){
+    io.to(r.id).emit("skyfall:miss",{
+     playerId:target.id,shooterId:shooter.id
+    });
+    return;
+   }
+   liveTarget.hp=Math.max(0,(liveTarget.hp??100)-damage);
+   io.to(r.id).emit("skyfall:hit",{
+    playerId:liveTarget.id,shooterId:shooter.id,
+    hitDx:Math.sign(shooter.x-liveTarget.x),
+    hitDz:Math.sign(shooter.z-liveTarget.z),
+    damage,hp:liveTarget.hp,maxHp:100,mode
+   });
+   broadcast(io,r);
+   if(liveTarget.hp<=0){
+    finishRound(io,r,r.players.indexOf(liveTarget));
+   }
+  },320);
+ });
+ socket.on("skyfall:reload",()=>{
+  const r=rooms.get(socket.data.skyfallRoom);
+  if(!r||r.phase!=="active")return;
+  const p=r.players.find(v=>v.id===socket.id);
+  if(!p||p.falling||(p.reloadingUntil||0)>Date.now())return;
+  if((p.ammo??12)>=(p.maxAmmo??12))return;
+  const duration=2400;
+  const deadline=Date.now()+duration;
+  p.reloadingUntil=deadline;
+  io.to(r.id).emit("skyfall:reload",{
+   playerId:p.id,duration,complete:false
+  });
+  broadcast(io,r);
+  setTimeout(()=>{
+   if(rooms.get(r.id)!==r||r.phase!=="active")return;
+   const live=r.players.find(v=>v.id===p.id);
+   if(!live||live.reloadingUntil!==deadline)return;
+   live.ammo=live.maxAmmo??12;
+   live.reloadingUntil=0;
+   io.to(r.id).emit("skyfall:reload",{
+    playerId:live.id,complete:true,ammo:live.ammo
+   });
+   broadcast(io,r);
+  },duration);
+ });
+ socket.on("skyfall:leave",()=>detach(socket,io));
+ socket.on("disconnect",()=>detach(socket,io));
+}
+module.exports={attachSkyfall};
